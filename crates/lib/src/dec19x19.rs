@@ -11,50 +11,31 @@ pub use fixed_num_macro::*;
 // ============
 // === i256 ===
 // ============
-// The ethnum implementation is a bit faster, but it contained some serious bugs that we reported
-// during development and they got fixed. On the other hand, the arrow implementation did not have
-// any obvious bugs.
+// Kept as feature-gated no-op bindings for backward compatibility with the `i256_ethnum` and
+// `i256_arrow` crate features; arithmetic now uses dedicated wide-integer routines directly.
 
 #[cfg(feature="i256_arrow")]
-use arrow_buffer::i256;
-
-#[cfg(feature="i256_arrow")]
-#[inline(always)]
-const fn i256_from_i128(val: i128) -> i256 {
-    i256::from_i128(val)
-}
-
-#[cfg(feature="i256_arrow")]
-#[inline(always)]
-fn i256_to_i128(val: i256) -> Option<i128> {
-    i256::to_i128(val)
-}
+use arrow_buffer as _;
 
 #[cfg(feature="i256_ethnum")]
-use ethnum::I256 as i256;
-
-#[cfg(feature="i256_ethnum")]
-#[inline(always)]
-const fn i256_from_i128(val: i128) -> i256 {
-    i256::new(val)
-}
-
-#[cfg(feature="i256_ethnum")]
-#[inline(always)]
-fn i256_to_i128(val: i256) -> Option<i128> {
-    i128::try_from(val).ok()
-}
+use ethnum as _;
 
 // =================
 // === Constants ===
 // =================
 
 const FRAC_SCALE_U128: u128 = FRAC_SCALE_I128 as u128;
+const FRAC_SCALE_U64: u64 = FRAC_SCALE_U128 as u64;
+const HALF_FRAC_SCALE_U64: u64 = (FRAC_SCALE_U128 / 2) as u64;
+const FIVE_POW_19: u64 = 19_073_486_328_125;
+// (5^19)^(-1) mod 2^64: exact multiplicative inverse for divisibility by 10^19 = 2^19 * 5^19.
+const INV_5_19_U64: u64 = 0x26b1_7250_6559_ce15;
+const LOW_19_MASK: u32 = (1 << 19) - 1;
+// floor(2^192 / 10^19) = 2^128 + RECIP_10_19_HI * 2^64 + RECIP_10_19_LO
+const RECIP_10_19_HI: u128 = 0xd83c_94fb_6d2a_c34a;
+const RECIP_10_19_LO: u128 = 0x5663_d3c7_a0d8_65ca;
 const FRAC_SCALE_F64: f64 = FRAC_SCALE_I128 as f64;
-const FRAC_SCALE_I256: i256 = i256_from_i128(FRAC_SCALE_I128);
 const FRAC_SCALE_I128_HALF: i128 = FRAC_SCALE_I128 / 2;
-const I256_TWO: i256 = i256_from_i128(2);
-const LN_2_I256: i256 = i256_from_i128(Dec19x19::LN_2.repr);
 
 // ================
 // === Dec19x19 ===
@@ -756,6 +737,93 @@ impl Mul for Dec19x19 {
     }
 }
 
+/// Computes the exact 256-bit unsigned product `(p3, p2, p1, p0)` of two `u128` values
+/// in base `2^64` (most-significant limb first).
+#[inline(always)]
+const fn wide_mul_u128(a: u128, b: u128) -> (u64, u64, u64, u64) {
+    let a0 = a as u64 as u128;
+    let a1 = (a >> 64) as u64 as u128;
+    let b0 = b as u64 as u128;
+    let b1 = (b >> 64) as u64 as u128;
+
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+
+    let mid = (p00 >> 64) + (p01 as u64 as u128) + (p10 as u64 as u128);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    ((hi >> 64) as u64, hi as u64, mid as u64, p00 as u64)
+}
+
+/// Computes `floor((p2 * 2^128 + p1 * 2^64 + p0) / 10^19)` exactly for all
+/// `p2 < 5_000_000_000_000_000_000` (i.e. whenever the quotient fits in `0..=i128::MAX`).
+#[inline(always)]
+const fn div_u192_by_10_19(p2: u64, p1: u64, p0: u64) -> u128 {
+    let p2_128 = p2 as u128;
+    let p1_128 = p1 as u128;
+    // p2 < 5e18 < 0.272 * 2^64, RECIP_10_19_LO < 0.338 * 2^64, RECIP_10_19_HI < 0.845 * 2^64,
+    // so t < 0.937 * 2^128 and cannot overflow u128.
+    let t = p2_128 * RECIP_10_19_LO + p1_128 * RECIP_10_19_HI + (p0 as u128);
+    let q_est = ((p2_128 << 64) | p1_128) + p2_128 * RECIP_10_19_HI + (t >> 64);
+
+    // Since 10^19 = 5^19 * 2^19 and 0 <= q - q_est <= 2,
+    // (P >> 19) - q_est * 5^19 < 3 * 5^19 < 2^46 << 2^64, so 64-bit modular arithmetic is exact.
+    let x0 = (p0 >> 19) | (p1 << 45);
+    let rem = x0.wrapping_sub((q_est as u64).wrapping_mul(FIVE_POW_19));
+    let adj = ((rem >= FIVE_POW_19) as u64) + ((rem >= 2 * FIVE_POW_19) as u64);
+    q_est + (adj as u128)
+}
+
+#[inline(always)]
+const fn checked_mul_wide(lhs: i128, rhs: i128) -> Option<i128> {
+    let neg = (lhs ^ rhs) < 0;
+    let ua = lhs.unsigned_abs();
+    let ub = rhs.unsigned_abs();
+    let (p3, p2, p1, p0) = wide_mul_u128(ua, ub);
+    // Exact product P = ua * ub satisfies floor(P / 10^19) <= i128::MAX iff P < 2^127 * 10^19
+    // = (10^19 / 2) * 2^128, i.e. p3 == 0 and p2 < 5_000_000_000_000_000_000.
+    if (p3 != 0) | (p2 >= HALF_FRAC_SCALE_U64) {
+        return None;
+    }
+    let mag = div_u192_by_10_19(p2, p1, p0);
+    let repr = mag as i128;
+    Some(if neg { -repr } else { repr })
+}
+
+#[inline(always)]
+const fn checked_mul_wide_opt(lhs: i128, rhs: i128) -> Option<i128> {
+    let neg = (lhs ^ rhs) < 0;
+    let ua = lhs.unsigned_abs();
+    let ub = rhs.unsigned_abs();
+
+    // Fast path for integer RHS (ub divisible by 10^19 = 2^19 * 5^19).
+    // Testing the low 19 bits rejects 99.9998% of fractional inputs in a single instruction.
+    if (ub as u32) & LOW_19_MASK == 0 {
+        let u_shr = ub >> 19;
+        let bi = (u_shr as u64).wrapping_mul(INV_5_19_U64);
+        if (bi as u128) * (FIVE_POW_19 as u128) == u_shr {
+            let bi128 = bi as u128;
+            let lo = (ua as u64 as u128) * bi128;
+            let hi = ((ua >> 64) as u64 as u128) * bi128 + (lo >> 64);
+            if hi >= (1u128 << 63) {
+                return None;
+            }
+            let mag = (hi << 64) | (lo as u64 as u128);
+            let repr = mag as i128;
+            return Some(if neg { -repr } else { repr });
+        }
+    }
+
+    let (p3, p2, p1, p0) = wide_mul_u128(ua, ub);
+    if (p3 != 0) | (p2 >= HALF_FRAC_SCALE_U64) {
+        return None;
+    }
+    let mag = div_u192_by_10_19(p2, p1, p0);
+    let repr = mag as i128;
+    Some(if neg { -repr } else { repr })
+}
+
 impl Dec19x19 {
     /// Multiplication without checking for overflow and no optimization for LHS or RHS being ints
     /// or fracs only. You probably want to use `Dec19x19::mul` with `mul_opt` flag disabled
@@ -763,27 +831,7 @@ impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
     pub fn unchecked_mul_no_opt(self, rhs: Self) -> Self {
-        // 1) sign & magnitudes
-        let neg = (self.repr < 0) ^ (rhs.repr < 0);
-        let ua  = self.repr.unsigned_abs();
-        let ub  = rhs.repr.unsigned_abs();
-
-        // 2) split into integer/fraction parts
-        let ai = ua / FRAC_SCALE_U128;
-        let af = ua % FRAC_SCALE_U128;
-        let bi = ub / FRAC_SCALE_U128;
-        let bf = ub % FRAC_SCALE_U128;
-
-        // 3) 128×128 multiplies
-        let int   = ai * bi;
-        let cross = ai * bf + bi * af;
-        let frac  = af * bf / FRAC_SCALE_U128;
-
-        // 4) reassemble
-        let mag = int * FRAC_SCALE_U128 + cross + frac;
-        let mut repr: i128 = mag.try_into().expect("Overflow");
-        if neg { repr = -repr; }
-        Self { repr }
+        Self { repr: checked_mul_wide(self.repr, rhs.repr).expect("Overflow") }
     }
 
     /// Multiplication without checking for overflow and optimization for LHS or RHS being ints or
@@ -792,42 +840,7 @@ impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
     pub fn unchecked_mul_opt(self, rhs: Self) -> Self {
-        // 1) sign & magnitudes
-        let neg = (self.repr < 0) ^ (rhs.repr < 0);
-        let ua  = self.repr.unsigned_abs();
-        let ub  = rhs.repr.unsigned_abs();
-
-        // 2) split into integer/fraction parts
-        let bi = ub / FRAC_SCALE_U128;
-        let bf = ub % FRAC_SCALE_U128;
-
-        // 3) 28×128 multiplies
-        let mag = if bf == 0 {
-            ua * bi
-        } else if bi == 0 {
-            let ai = ua / FRAC_SCALE_U128;
-            let af = ua % FRAC_SCALE_U128;
-            let cross = ai * bf;
-            let frac = af * bf / FRAC_SCALE_U128;
-            cross + frac
-        } else {
-            let ai = ua / FRAC_SCALE_U128;
-            let af = ua % FRAC_SCALE_U128;
-            let int = ai * bi * FRAC_SCALE_U128;
-            if af == 0 {
-                let cross = ai * bf;
-                int + cross
-            } else {
-                let cross = ai * bf + bi * af;
-                let frac = af * bf / FRAC_SCALE_U128;
-                int + cross + frac
-            }
-        };
-
-        // 4) reassemble
-        let mut repr: i128 = mag.try_into().expect("Overflow");
-        if neg { repr = -repr; }
-        Self { repr }
+        Self { repr: checked_mul_wide_opt(self.repr, rhs.repr).expect("Overflow") }
     }
 
     /// Multiplication with checking for overflow and no optimization for LHS or RHS being ints. You
@@ -835,32 +848,7 @@ impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
     pub fn checked_mul_no_opt(self, rhs: Self) -> Option<Self> {
-        // 1) sign & magnitudes
-        let neg = (self.repr < 0) ^ (rhs.repr < 0);
-        let ua  = self.repr.unsigned_abs();
-        let ub  = rhs.repr.unsigned_abs();
-
-        // 2) split into integer/fraction parts
-        let ai = ua / FRAC_SCALE_U128;
-        let af = ua % FRAC_SCALE_U128;
-        let bi = ub / FRAC_SCALE_U128;
-        let bf = ub % FRAC_SCALE_U128;
-
-        // 3) 128×128 multiplies
-        let int      = ai.checked_mul(bi)?;
-        let t1       = ai.checked_mul(bf)?;
-        let t2       = bi.checked_mul(af)?;
-        let cross    = t1.checked_add(t2)?;
-        let frac_mul = af.checked_mul(bf)?;
-        let frac     = frac_mul / FRAC_SCALE_U128; // Safe
-
-        // 4) reassemble
-        let scaled_int = int.checked_mul(FRAC_SCALE_U128)?;
-        let sum1       = scaled_int.checked_add(cross)?;
-        let mag        = sum1.checked_add(frac)?;
-        let mut repr: i128 = mag.try_into().ok()?;
-        if neg { repr = repr.checked_neg()?; }
-        Some(Self { repr })
+        checked_mul_wide(self.repr, rhs.repr).map(Self::from_repr)
     }
 
     /// Multiplication with checking for overflow and optimization for LHS or RHS being ints. You
@@ -868,46 +856,7 @@ impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
     pub fn checked_mul_opt(self, rhs: Self) -> Option<Self> {
-        // 1) sign & magnitudes
-        let neg = (self.repr < 0) ^ (rhs.repr < 0);
-        let ua  = self.repr.unsigned_abs();
-        let ub  = rhs.repr.unsigned_abs();
-
-        // 2) split into integer/fraction parts
-
-        let bi = ub / FRAC_SCALE_U128;
-        let bf = ub % FRAC_SCALE_U128;
-
-        // 3) 128×128 multiplies
-        let mag = if bf == 0 {
-            ua.checked_mul(bi)?
-        } else if bi == 0 {
-            let ai = ua / FRAC_SCALE_U128;
-            let af = ua % FRAC_SCALE_U128;
-            let cross    = ai.checked_mul(bf)?;
-            let frac_mul = af.checked_mul(bf)?;
-            let frac     = frac_mul / FRAC_SCALE_U128; // Safe
-            cross.checked_add(frac)?
-        } else {
-            let ai = ua / FRAC_SCALE_U128;
-            let af = ua % FRAC_SCALE_U128;
-            let int = ai.checked_mul(bi)?.checked_mul(FRAC_SCALE_U128)?;
-            if af == 0 {
-                let cross = ai.checked_mul(bf)?;
-                int.checked_add(cross)?
-            } else {
-                let t1       = ai.checked_mul(bf)?;
-                let t2       = bi.checked_mul(af)?;
-                let cross    = t1.checked_add(t2)?;
-                let frac_mul = af.checked_mul(bf)?;
-                let frac     = frac_mul / FRAC_SCALE_U128; // Safe
-                let sum1     = int.checked_add(cross)?;
-                sum1.checked_add(frac)?
-            }
-        };
-        let mut repr: i128 = mag.try_into().ok()?;
-        if neg { repr = repr.checked_neg()?; }
-        Some(Self { repr })
+        checked_mul_wide_opt(self.repr, rhs.repr).map(Self::from_repr)
     }
 }
 
@@ -1004,18 +953,241 @@ impl Div for Dec19x19 {
     }
 }
 
+/// Computes `floor(n / 10^19)` exactly for all `0 <= n <= 2^127` (all `i128::unsigned_abs()`).
+#[inline(always)]
+const fn div_u128_by_10_19(n: u128) -> u64 {
+    let n1 = (n >> 64) as u64 as u128;
+    let n0 = n as u64 as u128;
+    let t = n1 * RECIP_10_19_HI + n0;
+    let q_est = (n1 + (t >> 64)) as u64;
+    let x0 = (n >> 19) as u64;
+    let rem = x0.wrapping_sub(q_est.wrapping_mul(FIVE_POW_19));
+    q_est + ((rem >= FIVE_POW_19) as u64) + ((rem >= 2 * FIVE_POW_19) as u64)
+}
+
+/// Computes `n / 10^19` (truncating toward zero) for any `i128`.
+#[inline(always)]
+const fn div_i128_by_10_19(n: i128) -> i128 {
+    let q = div_u128_by_10_19(n.unsigned_abs()) as i128;
+    if n < 0 { -q } else { q }
+}
+
+/// Computes the exact 192-bit unsigned product `(p2, p1, p0)` of `a: u128` and `b: u64`.
+#[inline(always)]
+const fn mul_u128_by_u64(a: u128, b: u64) -> (u64, u64, u64) {
+    let a0 = a as u64 as u128;
+    let a1 = (a >> 64) as u64 as u128;
+    let b128 = b as u128;
+    let lo = a0 * b128;
+    let hi = a1 * b128 + (lo >> 64);
+    ((hi >> 64) as u64, hi as u64, lo as u64)
+}
+
+/// Lookup table for Möller-Granlund Algorithm 3 (`invert_limb`):
+/// `RECIP_TABLE[d9 - 256] = floor((2^19 - 3 * 2^8) / d9)` for `d9 in 256..=511`.
+const RECIP_TABLE: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let d9 = (i + 256) as u32;
+        t[i] = (((1u32 << 19) - 3 * (1u32 << 8)) / d9) as u16;
+        i += 1;
+    }
+    t
+};
+
+/// Möller-Granlund Algorithm 3: computes `floor((2^128 - 1) / d) - 2^64` for `d >= 2^63`.
+#[inline(always)]
+const fn invert_limb(d: u64) -> u64 {
+    let d0 = d & 1;
+    let d9 = (d >> 55) as usize;
+    let d40 = (d >> 24) + 1;
+    let d63 = (d >> 1) + d0;
+
+    let v0 = RECIP_TABLE[d9 - 256] as u64;
+    let v1 = (v0 << 11) - (((v0 * v0) * d40) >> 40) - 1;
+    let v2 = (v1 << 13) + ((v1 * ((1u64 << 60) - v1 * d40)) >> 47);
+    let e = (0u64.wrapping_sub(v2.wrapping_mul(d63))).wrapping_add((v2 >> 1).wrapping_mul(d0));
+    let mut v3 = (v2 << 31).wrapping_add((((v2 as u128) * (e as u128)) >> 65) as u64);
+
+    // v3 is in {exact - 1, exact}; increment iff (2^64 + v3 + 1) * d < 2^128.
+    let p = ((v3 as u128) + 1) * (d as u128);
+    if (p >> 64) + (d as u128) < (1u128 << 64) {
+        v3 += 1;
+    }
+    v3
+}
+
+/// Möller-Granlund Algorithm 6: computes `floor((2^192 - 1) / (d1 * 2^64 + d0)) - 2^64`
+/// for `d1 >= 2^63`.
+#[inline(always)]
+const fn invert_limb_3by2(d1: u64, d0: u64) -> u64 {
+    let mut v = invert_limb(d1);
+    let mut p = d1.wrapping_mul(v);
+    let (p2, carry) = p.overflowing_add(d0);
+    p = p2;
+    if carry {
+        v = v.wrapping_sub(1);
+        if p >= d1 {
+            v = v.wrapping_sub(1);
+            p = p.wrapping_sub(d1);
+        }
+        p = p.wrapping_sub(d1);
+    }
+    let t = (v as u128) * (d0 as u128);
+    let t1 = (t >> 64) as u64;
+    let t0 = t as u64;
+    let (p3, carry2) = p.overflowing_add(t1);
+    if carry2 {
+        v = v.wrapping_sub(1);
+        let rem = ((p3 as u128) << 64) | (t0 as u128);
+        let d = ((d1 as u128) << 64) | (d0 as u128);
+        if rem >= d {
+            v = v.wrapping_sub(1);
+        }
+    }
+    v
+}
+
+/// Möller-Granlund Algorithm 4: divides `(u1 * 2^64 + u0)` by normalized `d >= 2^63`
+/// with `u1 < d` and `v = invert_limb(d)`. Returns `(quotient, remainder)`.
+#[inline(always)]
+const fn divmod_2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let q = (v as u128) * (u1 as u128) + (((u1 as u128) << 64) | (u0 as u128));
+    let mut q1 = ((q >> 64) as u64).wrapping_add(1);
+    let q0 = q as u64;
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+/// Möller-Granlund Algorithm 5: divides `(u2 * 2^128 + u1 * 2^64 + u0)` by normalized
+/// `(d1 * 2^64 + d0)` with `d1 >= 2^63`, `(u2, u1) < (d1, d0)`, and `v = invert_limb_3by2(d1, d0)`.
+/// Returns `(quotient, rem_hi, rem_lo)`.
+#[inline(always)]
+const fn divmod_3by2(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+    let q = (v as u128) * (u2 as u128) + (((u2 as u128) << 64) | (u1 as u128));
+    let mut q1 = (q >> 64) as u64;
+    let q0 = q as u64;
+    let r1 = u1.wrapping_sub(q1.wrapping_mul(d1));
+    let t = (d0 as u128) * (q1 as u128);
+    let d = ((d1 as u128) << 64) | (d0 as u128);
+    let mut r = (((r1 as u128) << 64) | (u0 as u128)).wrapping_sub(t).wrapping_sub(d);
+    q1 = q1.wrapping_add(1);
+    if ((r >> 64) as u64) >= q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, (r >> 64) as u64, r as u64)
+}
+
+/// Divides a 192-bit unsigned integer `(n2, n1, n0)` by `d: u128` (`d > 0`),
+/// returning `Some(floor(N / d))` if the quotient fits in `u128`, or `None` on overflow.
+#[inline(always)]
+const fn div_u192_by_u128(n2: u64, n1: u64, n0: u64, d: u128) -> Option<u128> {
+    let d1 = (d >> 64) as u64;
+    if d1 == 0 {
+        // 1-limb divisor: d fits in u64.
+        let d0 = d as u64;
+        if n2 >= d0 {
+            return None;
+        }
+        let s = d0.leading_zeros();
+        let dn = d0 << s;
+        let (a2, a1, a0) = if s == 0 {
+            (n2, n1, n0)
+        } else {
+            let rs = 64 - s;
+            ((n2 << s) | (n1 >> rs), (n1 << s) | (n0 >> rs), n0 << s)
+        };
+        let v = invert_limb(dn);
+        let (q1, r1) = if a2 == 0 && a1 < dn {
+            (0, a1)
+        } else {
+            divmod_2by1(a2, a1, dn, v)
+        };
+        let (q0, _) = divmod_2by1(r1, a0, dn, v);
+        Some(((q1 as u128) << 64) | (q0 as u128))
+    } else {
+        // 2-limb divisor: normalize d so MSB of b1 is set.
+        let s = d1.leading_zeros();
+        let b = d << s;
+        let b1 = (b >> 64) as u64;
+        let b0 = b as u64;
+        let (a3, a2, a1, a0) = if s == 0 {
+            (0u64, n2, n1, n0)
+        } else {
+            let rs = 64 - s;
+            (
+                n2 >> rs,
+                (n2 << s) | (n1 >> rs),
+                (n1 << s) | (n0 >> rs),
+                n0 << s,
+            )
+        };
+        let a_hi = ((a3 as u128) << 64) | (a2 as u128);
+        if a_hi >= b {
+            return None;
+        }
+        let v = invert_limb_3by2(b1, b0);
+        if a3 == 0 && (((a2 as u128) << 64) | (a1 as u128)) < b {
+            let (q0, _, _) = divmod_3by2(a2, a1, a0, b1, b0, v);
+            Some(q0 as u128)
+        } else {
+            let (q1, r1, r0) = divmod_3by2(a3, a2, a1, b1, b0, v);
+            let (q0, _, _) = divmod_3by2(r1, r0, a0, b1, b0, v);
+            Some(((q1 as u128) << 64) | (q0 as u128))
+        }
+    }
+}
+
+#[inline(always)]
+const fn checked_div_wide(lhs: i128, rhs: i128) -> Option<i128> {
+    if rhs == 0 {
+        return None;
+    }
+    if lhs == 0 {
+        return Some(0);
+    }
+    let neg = (lhs ^ rhs) < 0;
+    let ua = lhs.unsigned_abs();
+    let ub = rhs.unsigned_abs();
+    let (n2, n1, n0) = mul_u128_by_u64(ua, FRAC_SCALE_U64);
+    let Some(q) = div_u192_by_u128(n2, n1, n0, ub) else {
+        return None;
+    };
+    let max_mag = (i128::MAX as u128) + (neg as u128);
+    if q > max_mag {
+        return None;
+    }
+    let repr = if neg {
+        0u128.wrapping_sub(q) as i128
+    } else {
+        q as i128
+    };
+    Some(repr)
+}
+
 impl UncheckedDiv for Dec19x19 {
     type Output = Self;
     #[track_caller]
     #[inline(always)]
     fn unchecked_div(self, rhs: Self) -> Self {
-        let lhs_i256 = i256_from_i128(self.repr);
-        let scaled_lhs = lhs_i256 * FRAC_SCALE_I256;
-        let result = scaled_lhs / rhs.repr;
-        #[cfg(inherit_overflow_checks)]
-        { Self::from_repr(i256_to_i128(result).expect("Overflow in Dec19x19 division")) }
-        #[cfg(not(inherit_overflow_checks))]
-        { Self::from_repr(result.as_i128()) }
+        Self::from_repr(
+            checked_div_wide(self.repr, rhs.repr)
+                .expect("Overflow or division by zero in Dec19x19 division"),
+        )
     }
 }
 
@@ -1024,11 +1196,7 @@ impl CheckedDiv for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn checked_div(self, rhs: Self) -> Option<Self> {
-        let lhs_i256 = i256_from_i128(self.repr);
-        let rhs_i256 = i256_from_i128(rhs.repr);
-        let scaled_lhs = lhs_i256 * FRAC_SCALE_I256;
-        let result = scaled_lhs.checked_div(rhs_i256)?;
-        i256_to_i128(result).map(Self::from_repr)
+        checked_div_wide(self.repr, rhs.repr).map(Self::from_repr)
     }
 }
 
@@ -1092,9 +1260,24 @@ impl_op_for_refs!(Div::div);
 impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
-    const fn trunc_impl(self, scale: i128) -> Self {
-        let int_part = self.repr / scale;
-        Self { repr: int_part * scale }
+    const fn trunc_10_19(self) -> Self {
+        let q = div_u128_by_10_19(self.repr.unsigned_abs());
+        let abs = (q as u128) * FRAC_SCALE_U128;
+        let repr = if self.repr < 0 { -(abs as i128) } else { abs as i128 };
+        Self { repr }
+    }
+
+    #[track_caller]
+    #[inline(always)]
+    const fn trunc_idx(self, idx: usize) -> Self {
+        if idx == 0 {
+            return self;
+        }
+        let scale = crate::i128_ops::POW10[idx] as u128;
+        let q = crate::i128_ops::div_u128_by_pow10(self.repr.unsigned_abs(), idx);
+        let abs = q * scale;
+        let repr = if self.repr < 0 { -(abs as i128) } else { abs as i128 };
+        Self { repr }
     }
 }
 
@@ -1102,7 +1285,7 @@ const_impl!{ impl Trunc for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn trunc(self) -> Self {
-        self.trunc_impl(FRAC_SCALE_I128)
+        self.trunc_10_19()
     }
 }}
 
@@ -1110,8 +1293,8 @@ const_impl!{ impl TruncTo for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn trunc_to(self, digits: i64) -> Self {
-        let scale = crate::i128_ops::scale_for(digits);
-        self.trunc_impl(scale)
+        let idx = crate::i128_ops::scale_index_for(digits);
+        self.trunc_idx(idx)
     }
 }}
 
@@ -1151,20 +1334,38 @@ const_impl!{ impl TruncTo for Dec19x19 {
 impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
-    const fn floor_impl(self, scale: i128) -> Self {
-        let frac = self.repr % scale;
-        let has_fraction = frac != 0;
+    const fn floor_10_19(self) -> Self {
+        let ua = self.repr.unsigned_abs();
+        let q = div_u128_by_10_19(ua);
+        let abs = (q as u128) * FRAC_SCALE_U128;
         let is_negative = self.repr < 0;
-        let subtract_one = has_fraction & is_negative;
-        let truncated = (self.repr / scale) * scale;
-        let repr = if subtract_one {
-            if let Some(result) = truncated.checked_sub(scale) {
-                result
-            } else {
-                self.repr
-            }
+        let sub_one = (abs != ua) & is_negative;
+        let abs_adj = abs + if sub_one { FRAC_SCALE_U128 } else { 0 };
+        let repr = if is_negative {
+            if (abs_adj as i128) < 0 { self.repr } else { -(abs_adj as i128) }
         } else {
-            truncated
+            abs as i128
+        };
+        Self { repr }
+    }
+
+    #[track_caller]
+    #[inline(always)]
+    const fn floor_idx(self, idx: usize) -> Self {
+        if idx == 0 {
+            return self;
+        }
+        let scale = crate::i128_ops::POW10[idx] as u128;
+        let ua = self.repr.unsigned_abs();
+        let q = crate::i128_ops::div_u128_by_pow10(ua, idx);
+        let abs = q * scale;
+        let is_negative = self.repr < 0;
+        let sub_one = (abs != ua) & is_negative;
+        let abs_adj = abs + if sub_one { scale } else { 0 };
+        let repr = if is_negative {
+            if (abs_adj as i128) < 0 { self.repr } else { -(abs_adj as i128) }
+        } else {
+            abs as i128
         };
         Self { repr }
     }
@@ -1174,7 +1375,7 @@ const_impl!{ impl Floor for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn floor(self) -> Self {
-        self.floor_impl(FRAC_SCALE_I128)
+        self.floor_10_19()
     }
 }}
 
@@ -1182,8 +1383,8 @@ const_impl!{ impl FloorTo for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn floor_to(self, digits: i64) -> Self {
-        let scale = crate::i128_ops::scale_for(digits);
-        self.floor_impl(scale)
+        let idx = crate::i128_ops::scale_index_for(digits);
+        self.floor_idx(idx)
     }
 }}
 
@@ -1224,20 +1425,42 @@ const_impl!{ impl FloorTo for Dec19x19 {
 impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
-    const fn ceil_impl(self, scale: i128) -> Self {
-        let frac = self.repr % scale;
-        let has_fraction = frac != 0;
+    const fn ceil_10_19(self) -> Self {
+        let ua = self.repr.unsigned_abs();
+        let q = div_u128_by_10_19(ua);
+        let abs = (q as u128) * FRAC_SCALE_U128;
         let is_positive = self.repr > 0;
-        let add_one = has_fraction & is_positive;
-        let truncated = (self.repr / scale) * scale;
-        let repr = if add_one {
-            if let Some(result) = truncated.checked_add(scale) {
-                result
-            } else {
-                self.repr
-            }
+        let add_one = (abs != ua) & is_positive;
+        let abs_adj = abs + if add_one { FRAC_SCALE_U128 } else { 0 };
+        let repr = if self.repr < 0 {
+            -(abs as i128)
+        } else if (abs_adj as i128) < 0 {
+            self.repr
         } else {
-            truncated
+            abs_adj as i128
+        };
+        Self { repr }
+    }
+
+    #[track_caller]
+    #[inline(always)]
+    const fn ceil_idx(self, idx: usize) -> Self {
+        if idx == 0 {
+            return self;
+        }
+        let scale = crate::i128_ops::POW10[idx] as u128;
+        let ua = self.repr.unsigned_abs();
+        let q = crate::i128_ops::div_u128_by_pow10(ua, idx);
+        let abs = q * scale;
+        let is_positive = self.repr > 0;
+        let add_one = (abs != ua) & is_positive;
+        let abs_adj = abs + if add_one { scale } else { 0 };
+        let repr = if self.repr < 0 {
+            -(abs as i128)
+        } else if (abs_adj as i128) < 0 {
+            self.repr
+        } else {
+            abs_adj as i128
         };
         Self { repr }
     }
@@ -1247,7 +1470,7 @@ const_impl!{ impl Ceil for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn ceil(self) -> Self {
-        self.ceil_impl(FRAC_SCALE_I128)
+        self.ceil_10_19()
     }
 }}
 
@@ -1255,8 +1478,8 @@ const_impl!{ impl CeilTo for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn ceil_to(self, digits: i64) -> Self {
-        let scale = crate::i128_ops::scale_for(digits);
-        self.ceil_impl(scale)
+        let idx = crate::i128_ops::scale_index_for(digits);
+        self.ceil_idx(idx)
     }
 }}
 
@@ -1365,15 +1588,39 @@ const_impl!{ impl CeilTo for Dec19x19 {
 impl Dec19x19 {
     #[track_caller]
     #[inline(always)]
-    const fn round_impl(self, scale: i128, scale_half: i128) -> Self {
+    const fn round_10_19(self) -> Self {
         let sign = self.repr >> 127; // 0 for +, -1 for -
-        let bias = (scale_half ^ sign) - sign; // HALF or -HALF without branches
-        let rounded = if let Some(t) = self.repr.checked_add(bias) {
-            t / scale
+        let bias = (FRAC_SCALE_I128_HALF ^ sign) - sign; // HALF or -HALF without branches
+        let t = if let Some(v) = self.repr.checked_add(bias) {
+            v
         } else {
-            self.repr / scale
+            self.repr
         };
-        Self { repr: rounded * scale }
+        let q = div_u128_by_10_19(t.unsigned_abs());
+        let abs = (q as u128) * FRAC_SCALE_U128;
+        let repr = if t < 0 { -(abs as i128) } else { abs as i128 };
+        Self { repr }
+    }
+
+    #[track_caller]
+    #[inline(always)]
+    const fn round_idx(self, idx: usize) -> Self {
+        if idx == 0 {
+            return self;
+        }
+        let scale_i = crate::i128_ops::POW10[idx];
+        let scale_half = scale_i >> 1;
+        let sign = self.repr >> 127;
+        let bias = (scale_half ^ sign) - sign;
+        let t = if let Some(v) = self.repr.checked_add(bias) {
+            v
+        } else {
+            self.repr
+        };
+        let q = crate::i128_ops::div_u128_by_pow10(t.unsigned_abs(), idx);
+        let abs = q * (scale_i as u128);
+        let repr = if t < 0 { -(abs as i128) } else { abs as i128 };
+        Self { repr }
     }
 }
 
@@ -1381,7 +1628,7 @@ const_impl!{ impl Round for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn round(self) -> Self {
-        self.round_impl(FRAC_SCALE_I128, FRAC_SCALE_I128_HALF)
+        self.round_10_19()
     }
 }}
 
@@ -1389,15 +1636,39 @@ const_impl!{ impl RoundTo for Dec19x19 {
     #[track_caller]
     #[inline(always)]
     fn round_to(self, digits: i64) -> Self {
-        let scale = crate::i128_ops::scale_for(digits);
-        let scale_half = scale / 2;
-        self.round_impl(scale, scale_half)
+        let idx = crate::i128_ops::scale_index_for(digits);
+        self.round_idx(idx)
     }
 }}
 
 // ============
 // === Sqrt ===
 // ============
+
+/// Exact 192-bit square `(sq2, sq1, sq0)` of `s < 2^96`.
+#[inline(always)]
+const fn sq_u96(s: u128) -> (u64, u64, u64) {
+    let s0 = s as u64 as u128;
+    let s1 = (s >> 64) as u64 as u128;
+    let p00 = s0 * s0;
+    let p01_doubled = (s0 * s1) << 1;
+    let p11 = s1 * s1;
+    let mid = (p00 >> 64) + (p01_doubled as u64 as u128);
+    let hi = p11 + (p01_doubled >> 64) + (mid >> 64);
+    (hi as u64, mid as u64, p00 as u64)
+}
+
+/// Computes `|a - b|` for two 192-bit unsigned integers along with `a < b`.
+#[inline(always)]
+fn abs_diff_u192(a: (u64, u64, u64), b: (u64, u64, u64)) -> (bool, u64, u64, u64) {
+    let neg = a < b;
+    let (hi_op, lo_op) = if neg { (b, a) } else { (a, b) };
+    let hi_lo = ((hi_op.1 as u128) << 64) | (hi_op.2 as u128);
+    let lo_lo = ((lo_op.1 as u128) << 64) | (lo_op.2 as u128);
+    let (diff_lo, borrow) = hi_lo.overflowing_sub(lo_lo);
+    let diff2 = hi_op.0 - lo_op.0 - (borrow as u64);
+    (neg, diff2, (diff_lo >> 64) as u64, diff_lo as u64)
+}
 
 /// # Tests
 ///
@@ -1430,25 +1701,82 @@ impl UncheckedSqrt for Dec19x19 {
         if self.repr == 0 {
             return Self::from_repr(0);
         }
-        let initial_guess = {
-            let self_f64 = self.repr as f64 / FRAC_SCALE_F64;
-            let approx_sqrt = self_f64.sqrt();
-            i256_from_i128((approx_sqrt * FRAC_SCALE_F64) as i128)
-        };
-        let x = i256_from_i128(self.repr);
-        let scale = FRAC_SCALE_I256;
-        let mut guess = initial_guess;
-        let mut last;
+        // Compute N = repr * 10^19 (64..=191 bits).
+        let (x2, x1, x0) = mul_u128_by_u64(self.repr as u128, FRAC_SCALE_U64);
 
-        // Newton-Raphson loop
+        // Extract top 51-52 bits of N with an even bit-shift `shift = 2 * k` (in 12..=140).
+        // `top` lies in [2^50, 2^52), so `top as i64 as f64` is exact in a single instruction.
+        let bits = if x2 != 0 {
+            192 - x2.leading_zeros()
+        } else if x1 != 0 {
+            128 - x1.leading_zeros()
+        } else {
+            64 - x0.leading_zeros()
+        };
+        let shift = (bits - 51) & !1;
+        let k = shift >> 1;
+        let top: u64 = if shift >= 128 {
+            x2 >> (shift - 128)
+        } else if shift >= 64 {
+            let s = shift - 64;
+            if s == 0 { x1 } else { (x2 << (64 - s)) | (x1 >> s) }
+        } else {
+            (x1 << (64 - shift)) | (x0 >> shift)
+        };
+
+        // 53-bit seed from hardware f64 sqrt (all conversions use signed i64 <-> f64).
+        let root_f = (top as i64 as f64).sqrt();
+        let inv_2root = 0.5 / root_f;
+        let r53 = (root_f * ((1u64 << 27) as f64)) as i64 as u64;
+        let s0: u128 = if k >= 27 {
+            (r53 as u128) << (k - 27)
+        } else {
+            (r53 >> (27 - k)) as u128
+        };
+
+        // Refine using exact 192-bit residual `N - s0^2` and f64 reciprocal (zero integer divs).
+        let (rem_neg, r2, r1, r0) = abs_diff_u192((x2, x1, x0), sq_u96(s0));
+        // |rem| < 2^(2k + 3), so shifting right by rshift = max(0, 2k - 58) <= 82 fits in i64.
+        let rshift = (2 * k).saturating_sub(58);
+        let rem_scaled: u64 = if rshift >= 64 {
+            let s = rshift - 64;
+            if s == 0 { r1 } else { (r2 << (64 - s)) | (r1 >> s) }
+        } else if rshift == 0 {
+            r0
+        } else {
+            (r1 << (64 - rshift)) | (r0 >> rshift)
+        };
+        let exp_adj = (rshift as i64 - k as i64) << 52;
+        let inv_scaled = f64::from_bits(inv_2root.to_bits().wrapping_add(exp_adj as u64));
+        let delta = ((rem_scaled as i64 as f64) * inv_scaled) as i64 as u128;
+        let mut s = if rem_neg { s0.saturating_sub(delta) } else { s0 + delta };
+
+        // Enforce exactness `s^2 <= N < (s + 1)^2` via one 96-bit square (at most 1 adjustment).
+        let (mut sq2, mut sq1, mut sq0) = sq_u96(s);
+        while (sq2, sq1, sq0) > (x2, x1, x0) {
+            let dec = (s << 1) - 1;
+            s -= 1;
+            let (lo, borrow) = (((sq1 as u128) << 64) | (sq0 as u128)).overflowing_sub(dec);
+            sq2 -= borrow as u64;
+            sq1 = (lo >> 64) as u64;
+            sq0 = lo as u64;
+        }
         loop {
-            last = guess;
-            guess = (guess + (x * scale) / guess) / I256_TWO;
-            if (last - guess).wrapping_abs() <= i256::ONE {
+            let inc = (s << 1) + 1;
+            let (lo, carry) = (((sq1 as u128) << 64) | (sq0 as u128)).overflowing_add(inc);
+            let nsq2 = sq2 + (carry as u64);
+            let nsq1 = (lo >> 64) as u64;
+            let nsq0 = lo as u64;
+            if (nsq2, nsq1, nsq0) <= (x2, x1, x0) {
+                s += 1;
+                sq2 = nsq2;
+                sq1 = nsq1;
+                sq0 = nsq0;
+            } else {
                 break;
             }
         }
-        Self::from_repr(guess.as_i128())
+        Self::from_repr(s as i128)
     }
 }
 
@@ -1515,12 +1843,28 @@ const_impl!{ impl CheckedLog10Floor for Dec19x19 {
 // ==========
 
 // sqrt(2) * 10^19   = 1.4142135623730950488e19
-const SQRT2_UP_I128: i128 = 14_142_135_623_730_950_488;
+const SQRT2_UP_U128: u128 = 14_142_135_623_730_950_488;
 // (10^19 / sqrt(2)) = 7.071067811865475244e18
-const SQRT2_DN_I128: i128 =  7_071_067_811_865_475_244;
+const SQRT2_DN_U128: u128 =  7_071_067_811_865_475_244;
 
-const SQRT2_UP_I256: i256 = i256_from_i128(SQRT2_UP_I128);
-const SQRT2_DN_I256: i256 = i256_from_i128(SQRT2_DN_I128);
+// Precomputed Granlund-Montgomery reciprocals `(M, s)` for odd `k = 3, 5, ..., 29` in the atanh
+// series, exact for all `u_pow < 2^56` (max `u_pow` at k=3 is `< 5.1e16 < 2^56`).
+const ATANH_ODD_RECIP: [(u64, u32); 14] = [
+    (0xaaaa_aaaa_aaaa_aaab, 1), // k = 3
+    (0xcccc_cccc_cccc_cccd, 2), // k = 5
+    (0x9249_2492_4924_924a, 2), // k = 7
+    (0xe38e_38e3_8e38_e38f, 3), // k = 9
+    (0xba2e_8ba2_e8ba_2e8c, 3), // k = 11
+    (0x9d89_d89d_89d8_9d8a, 3), // k = 13
+    (0x8888_8888_8888_8889, 3), // k = 15
+    (0xf0f0_f0f0_f0f0_f0f1, 4), // k = 17
+    (0xd794_35e5_0d79_435f, 4), // k = 19
+    (0xc30c_30c3_0c30_c30d, 4), // k = 21
+    (0xb216_42c8_590b_2165, 4), // k = 23
+    (0xa3d7_0a3d_70a3_d70b, 4), // k = 25
+    (0x97b4_25ed_097b_425f, 4), // k = 27
+    (0x8d3d_cb08_d3dc_b08e, 4), // k = 29
+];
 
 /// # Tests
 ///
@@ -1543,54 +1887,56 @@ impl UncheckedLn for Dec19x19 {
     fn unchecked_ln(self) -> Self {
         debug_assert!(self.repr > 0);
 
-        // 1) lift into i256
-        let mut v      = i256_from_i128(self.repr);
-        let scale      = FRAC_SCALE_I256;  // = 10^19 in i256
-        let two        = I256_TWO;
-        let ln2        = LN_2_I256;
-        let sqrt2_up   = SQRT2_UP_I256;    // = scale*√2
-        let sqrt2_dn   = SQRT2_DN_I256;    // = scale/√2
+        // 1) O(1) range-reduce v into [scale/sqrt(2), scale*sqrt(2)] via leading_zeros.
+        let mut v = self.repr as u128;
+        let exp: i128 = if v > SQRT2_UP_U128 {
+            let mut shift = 64 - v.leading_zeros();
+            v >>= shift;
+            if v > SQRT2_UP_U128 {
+                v >>= 1;
+                shift += 1;
+            }
+            shift as i128
+        } else if v < SQRT2_DN_U128 {
+            let mut shift = v.leading_zeros() - 65;
+            v <<= shift;
+            if v < SQRT2_DN_U128 {
+                v <<= 1;
+                shift += 1;
+            }
+            -(shift as i128)
+        } else {
+            0
+        };
 
-        // 2) range‑reduce v so that v ∈ [scale/√2, scale*√2]
-        let mut exp = 0i128;
-        while v > sqrt2_up {
-            v /= two;
-            exp += 1;
-        }
-        while v < sqrt2_dn {
-            v *= two;
-            exp -= 1;
-        }
+        // 2) atanh substitution: u = (v - scale) / (v + scale), scaled by `scale`.
+        // Since v in [7.07e18, 1.414e19], |v - scale| * scale < 4.15e37 < 2^126 and |u| < 2^61.
+        let u_neg = v < FRAC_SCALE_U128;
+        let num_abs = v.abs_diff(FRAC_SCALE_U128);
+        let den = v + FRAC_SCALE_U128;
+        let num_scaled = num_abs * FRAC_SCALE_U128;
+        let u_abs = div_u192_by_u128(0, (num_scaled >> 64) as u64, num_scaled as u64, den)
+            .expect("atanh u fits in u64") as u64;
 
-        // 3) atanh trick: u = (v−scale)/(v+scale), scaled by `scale`
-        let num = v - scale;
-        let den = v + scale;
-        let u = (num * scale) / den;
-
-        // 4) atanh-series: ln(v/scale) = 2·Σₖ [ u^(2k+1) / (2k+1) ]
-        let mut u_pow = u;
-        let mut sum   = u;
-        let mut k     = 1i128;
-        loop {
-            // u_pow ← u_pow · u² / scale²
-            u_pow = (u_pow * u / scale) * u / scale;
-            k += 2;
-            let term = u_pow / i256_from_i128(k);
-            if term == i256::ZERO {
+        // 3) atanh series: ln(v/scale) = 2 * sum_k [ u^(2k+1) / (2k+1) ].
+        // All intermediates fit in u64 / u128 with zero i256 or hardware div instructions.
+        let mut u_pow = u_abs;
+        let mut sum = u_abs;
+        let u_abs_128 = u_abs as u128;
+        for &(recip, shift) in &ATANH_ODD_RECIP {
+            let p1 = div_u128_by_10_19((u_pow as u128) * u_abs_128);
+            u_pow = div_u128_by_10_19((p1 as u128) * u_abs_128);
+            let term = ((((u_pow as u128) * (recip as u128)) >> 64) as u64) >> shift;
+            if term == 0 {
                 break;
             }
             sum += term;
         }
-        let ln_mant = sum * i256_from_i128(2);
+        let ln_mant_abs = (sum as i128) << 1;
+        let ln_mant = if u_neg { -ln_mant_abs } else { ln_mant_abs };
 
-        // 5) add back exponent·ln(2)
-        let result = ln_mant + ln2 * i256_from_i128(exp);
-
-        // 6) to Dec19x19, preserving your overflow‑checks cfg
-        #[cfg(inherit_overflow_checks)]
-        { Self::from_repr(i256_to_i128(result).expect("Overflow")) }
-        #[cfg(not(inherit_overflow_checks))]
-        { Self::from_repr(result.as_i128()) }
+        // 4) add back exponent * ln(2); |result| <= 44.3 * 10^19 << i128::MAX.
+        Self::from_repr(ln_mant + Self::LN_2.repr * exp)
     }
 }
 
@@ -1820,7 +2166,7 @@ macro_rules! gen_from_fix128_for_x {
                 #[inline(always)]
                 #[allow(trivial_numeric_casts)]
                 fn from(value: Dec19x19) -> Self {
-                    (value.repr / FRAC_SCALE_I128) as Self
+                    div_i128_by_10_19(value.repr) as Self
                 }
             }
         )*
@@ -1852,7 +2198,7 @@ macro_rules! gen_try_from_fix128_for_x {
                 #[track_caller]
                 #[inline(always)]
                 fn try_from(value: Dec19x19) -> Result<Self, Self::Error> {
-                    let val = value.repr / FRAC_SCALE_I128;
+                    let val = div_i128_by_10_19(value.repr);
                     if val > $i::MAX as i128 || val < $i::MIN as i128 {
                         return Err("Overflow: Dec19x19 too large or too small.");
                     }
@@ -1884,9 +2230,9 @@ impl From<Dec19x19> for f64 {
     #[track_caller]
     #[inline(always)]
     fn from(value: Dec19x19) -> Self {
-        let int_part = (value.repr / FRAC_SCALE_I128) as Self;
-        let frac_part = (value.repr % FRAC_SCALE_I128) as Self / FRAC_SCALE_I128 as Self;
-        int_part + frac_part
+        let int_i128 = div_i128_by_10_19(value.repr);
+        let frac_i128 = value.repr - int_i128 * FRAC_SCALE_I128;
+        (int_i128 as Self) + (frac_i128 as Self) / FRAC_SCALE_F64
     }
 }
 
@@ -2051,5 +2397,522 @@ impl Format for Dec19x19 {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Independent schoolbook exact `(a * b) / 10^19` reference (truncating toward zero)
+    /// using long binary division on 256-bit unsigned integers, matching baseline `try_into::<i128>()`
+    /// overflow semantics (`mag <= i128::MAX`).
+    fn ref_checked_mul(lhs: i128, rhs: i128) -> Option<i128> {
+        let neg = (lhs < 0) ^ (rhs < 0);
+        let ua = lhs.unsigned_abs();
+        let ub = rhs.unsigned_abs();
+
+        // Exact 256-bit product as four u64 limbs (big-endian: [p3, p2, p1, p0]).
+        let a0 = ua as u64 as u128;
+        let a1 = (ua >> 64) as u64 as u128;
+        let b0 = ub as u64 as u128;
+        let b1 = (ub >> 64) as u64 as u128;
+        let p00 = a0 * b0;
+        let p01 = a0 * b1;
+        let p10 = a1 * b0;
+        let p11 = a1 * b1;
+        let mid = (p00 >> 64) + (p01 as u64 as u128) + (p10 as u64 as u128);
+        let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+        let limbs = [(hi >> 64) as u64, hi as u64, mid as u64, p00 as u64];
+
+        // Schoolbook bit-by-bit division of 256-bit integer by 10^19.
+        let mut q = [0u64; 4];
+        let mut rem: u128 = 0;
+        for limb_idx in 0..4 {
+            let mut q_limb = 0u64;
+            for bit in (0..64).rev() {
+                rem = (rem << 1) | (((limbs[limb_idx] >> bit) & 1) as u128);
+                if rem >= FRAC_SCALE_U128 {
+                    rem -= FRAC_SCALE_U128;
+                    q_limb |= 1u64 << bit;
+                }
+            }
+            q[limb_idx] = q_limb;
+        }
+
+        if q[0] != 0 || q[1] != 0 {
+            return None;
+        }
+        let mag = ((q[2] as u128) << 64) | (q[3] as u128);
+        let mut repr: i128 = mag.try_into().ok()?;
+        if neg {
+            repr = repr.checked_neg()?;
+        }
+        Some(repr)
+    }
+
+    /// Independent schoolbook exact `(lhs * 10^19) / rhs` reference (truncating toward zero).
+    fn ref_checked_div(lhs: i128, rhs: i128) -> Option<i128> {
+        if rhs == 0 {
+            return None;
+        }
+        let neg = (lhs < 0) ^ (rhs < 0);
+        let ua = lhs.unsigned_abs();
+        let ub = rhs.unsigned_abs();
+        let limbs: [u64; 3] = mul_u128_by_u64(ua, FRAC_SCALE_U64).into();
+
+        // Bit-by-bit division of 192-bit numerator by 128-bit divisor.
+        let mut q_hi = 0u64;
+        let mut q_lo = 0u128;
+        let mut rem: u128 = 0;
+        let mut rem_carry: u128 = 0;
+        for (idx, &limb) in limbs.iter().enumerate() {
+            for bit in (0..64).rev() {
+                let b = ((limb >> bit) & 1) as u128;
+                rem_carry = (rem_carry << 1) | (rem >> 127);
+                rem = (rem << 1) | b;
+                if rem_carry > 0 || rem >= ub {
+                    let (new_rem, borrow) = rem.overflowing_sub(ub);
+                    rem = new_rem;
+                    rem_carry -= borrow as u128;
+                    let total_bit = (2 - idx) * 64 + bit;
+                    if total_bit >= 128 {
+                        q_hi |= 1u64 << (total_bit - 128);
+                    } else {
+                        q_lo |= 1u128 << total_bit;
+                    }
+                }
+            }
+        }
+        if q_hi != 0 {
+            return None;
+        }
+        let max_mag = (i128::MAX as u128) + (neg as u128);
+        if q_lo > max_mag {
+            return None;
+        }
+        Some(if neg {
+            0u128.wrapping_sub(q_lo) as i128
+        } else {
+            q_lo as i128
+        })
+    }
+
+    /// Independent exact reference for baseline `unchecked_ln`.
+    fn ref_ln(repr: i128) -> i128 {
+        assert!(repr > 0);
+        let mut v = repr as u128;
+        let mut exp = 0i128;
+        while v > SQRT2_UP_U128 {
+            v /= 2;
+            exp += 1;
+        }
+        while v < SQRT2_DN_U128 {
+            v *= 2;
+            exp -= 1;
+        }
+        let u_neg = v < FRAC_SCALE_U128;
+        let num_abs = v.abs_diff(FRAC_SCALE_U128);
+        let den = v + FRAC_SCALE_U128;
+        let u_abs = (num_abs * FRAC_SCALE_U128) / den;
+        let mut u_pow = u_abs;
+        let mut sum = u_abs;
+        let mut k = 1u128;
+        loop {
+            u_pow = ((u_pow * u_abs) / FRAC_SCALE_U128) * u_abs / FRAC_SCALE_U128;
+            k += 2;
+            let term = u_pow / k;
+            if term == 0 {
+                break;
+            }
+            sum += term;
+        }
+        let ln_mant = if u_neg {
+            -((sum * 2) as i128)
+        } else {
+            (sum * 2) as i128
+        };
+        ln_mant + Dec19x19::LN_2.repr * exp
+    }
+
+    #[test]
+    fn mul_edge_cases_and_overflow_boundaries() {
+        let one = Dec19x19!(1);
+        let neg_one = Dec19x19!(-1);
+        let zero = Dec19x19!(0);
+        let step = Dec19x19::SMALLEST_STEP;
+
+        // Exact boundary and sign cases matching baseline try_into::<i128>() semantics.
+        let pairs: &[(Dec19x19, Dec19x19)] = &[
+            (zero, zero),
+            (zero, Dec19x19::MAX),
+            (zero, Dec19x19::MIN),
+            (Dec19x19::MAX, zero),
+            (Dec19x19::MIN, zero),
+            (Dec19x19::MAX, one),
+            (Dec19x19::MAX, neg_one),
+            (Dec19x19::MIN, one),
+            (Dec19x19::MIN, neg_one),
+            (Dec19x19::MIN + step, one),
+            (Dec19x19::MIN + step, neg_one),
+            (Dec19x19::MIN, Dec19x19::from_repr(FRAC_SCALE_I128 - 1)),
+            (Dec19x19::MIN, Dec19x19::from_repr(-(FRAC_SCALE_I128 - 1))),
+            (Dec19x19::MAX, Dec19x19!(2)),
+            (Dec19x19::MIN, Dec19x19!(2)),
+            (Dec19x19::MAX, Dec19x19!(0.5)),
+            (Dec19x19::MIN, Dec19x19!(0.5)),
+            (Dec19x19::MIN, Dec19x19!(-0.5)),
+            (step, step),
+            (-step, step),
+            (step, -step),
+            (-step, -step),
+            // Sub-ULP truncation near 1 ULP boundary.
+            (Dec19x19::from_repr(3_162_277_660), Dec19x19::from_repr(3_162_277_660)),
+            (Dec19x19::from_repr(-3_162_277_660), Dec19x19::from_repr(3_162_277_660)),
+            (Dec19x19::from_repr(3_162_277_661), Dec19x19::from_repr(3_162_277_661)),
+            (Dec19x19::from_repr(-3_162_277_661), Dec19x19::from_repr(3_162_277_661)),
+            // Integer-RHS modular-inverse fast path: false positives with 19 trailing zero bits
+            // that are NOT multiples of 10^19 = 2^19 * 5^19.
+            (Dec19x19!(123.456), Dec19x19::from_repr(1i128 << 19)),
+            (Dec19x19!(-123.456), Dec19x19::from_repr(-(1i128 << 19))),
+            (Dec19x19!(123.456), Dec19x19::from_repr(1i128 << 64)),
+            (Dec19x19!(123.456), Dec19x19::from_repr(1i128 << 100)),
+            (Dec19x19::MAX_INT, one),
+            (Dec19x19::MIN_INT, one),
+            (Dec19x19::MIN_INT, neg_one),
+            // Exact boundary where ua * ub is just below and just at 2^127 * 10^19.
+            (Dec19x19::from_repr(1i128 << 100), Dec19x19::from_repr((1i128 << 27) * 10)),
+            (Dec19x19::from_repr(1i128 << 100), Dec19x19::from_repr(FRAC_SCALE_I128 << 27)),
+            (Dec19x19::from_repr((1i128 << 100) - 1), Dec19x19::from_repr(FRAC_SCALE_I128 << 27)),
+        ];
+
+        for &(a, b) in pairs {
+            let expected = ref_checked_mul(a.repr, b.repr).map(Dec19x19::from_repr);
+            assert_eq!(a.checked_mul_opt(b), expected, "checked_mul_opt({a}, {b})");
+            assert_eq!(a.checked_mul_no_opt(b), expected, "checked_mul_no_opt({a}, {b})");
+            if let Some(exp) = expected {
+                assert_eq!(a.unchecked_mul_opt(b), exp, "unchecked_mul_opt({a}, {b})");
+                assert_eq!(a.unchecked_mul_no_opt(b), exp, "unchecked_mul_no_opt({a}, {b})");
+            }
+        }
+    }
+
+    #[test]
+    fn mul_differential_random_and_i256_parity() {
+        let mut rng = StdRng::seed_from_u64(0x5eed_cafe_1234_5678);
+        for i in 0u64..20_000 {
+            let (a, b) = match i % 5 {
+                // Full 128-bit random (exercises overflow detection and all p2 ranges)
+                0 => (
+                    Dec19x19::from_repr(rng.random::<i128>()),
+                    Dec19x19::from_repr(rng.random::<i128>()),
+                ),
+                // Non-overflowing mixed fractional
+                1 => (
+                    Dec19x19::rand(i, 0..=9, 0..=19),
+                    Dec19x19::rand(100_000 + i, 0..=9, 0..=19),
+                ),
+                // Integer RHS fast path (bf == 0)
+                2 => (
+                    Dec19x19::rand(i, 0..=9, 0..=19),
+                    Dec19x19::rand(200_000 + i, 0..=9, 0),
+                ),
+                // Near-boundary products around i128::MAX
+                3 => {
+                    let shift_a = rng.random_range(1u32..127);
+                    let shift_b = (127u32 + 63).saturating_sub(shift_a).min(126);
+                    let ua = rng.random::<u128>() >> (128 - shift_a);
+                    let ub = rng.random::<u128>() >> (128 - shift_b);
+                    let sa = if rng.random_bool(0.5) { -(ua as i128) } else { ua as i128 };
+                    let sb = if rng.random_bool(0.5) { -(ub as i128) } else { ub as i128 };
+                    (Dec19x19::from_repr(sa), Dec19x19::from_repr(sb))
+                }
+                // Sub-ULP small fractional values
+                _ => {
+                    let ua = rng.random_range(0i128..FRAC_SCALE_I128);
+                    let ub = rng.random_range(0i128..FRAC_SCALE_I128);
+                    let sa = if rng.random_bool(0.5) { -ua } else { ua };
+                    let sb = if rng.random_bool(0.5) { -ub } else { ub };
+                    (Dec19x19::from_repr(sa), Dec19x19::from_repr(sb))
+                }
+            };
+
+            let expected = ref_checked_mul(a.repr, b.repr).map(Dec19x19::from_repr);
+            assert_eq!(a.checked_mul_opt(b), expected, "opt mismatch for {:?} * {:?}", a.repr, b.repr);
+            assert_eq!(a.checked_mul_no_opt(b), expected, "no_opt mismatch for {:?} * {:?}", a.repr, b.repr);
+
+            #[cfg(feature = "i256_ethnum")]
+            {
+                let exact_i256 = (ethnum::I256::new(a.repr) * ethnum::I256::new(b.repr))
+                    / ethnum::I256::new(FRAC_SCALE_I128);
+                let exact_opt = i128::try_from(exact_i256).ok().and_then(|v| {
+                    // Baseline rejects mag == 2^127 even when negative.
+                    if v == i128::MIN { None } else { Some(Dec19x19::from_repr(v)) }
+                });
+                assert_eq!(expected, exact_opt)
+            };
+
+            if let Some(exp) = expected {
+                assert_eq!(a.unchecked_mul_opt(b), exp);
+                assert_eq!(a.unchecked_mul_no_opt(b), exp);
+            }
+        }
+    }
+
+    #[test]
+    fn div_edge_cases_and_differential_parity() {
+        let one = Dec19x19!(1);
+        let neg_one = Dec19x19!(-1);
+        let zero = Dec19x19!(0);
+        let step = Dec19x19::SMALLEST_STEP;
+
+        let pairs: &[(Dec19x19, Dec19x19)] = &[
+            (zero, zero),
+            (one, zero),
+            (Dec19x19::MIN, zero),
+            (zero, one),
+            (zero, neg_one),
+            (zero, Dec19x19::MIN),
+            (Dec19x19::MIN, one),
+            (Dec19x19::MIN, neg_one),
+            (Dec19x19::MAX, one),
+            (Dec19x19::MAX, neg_one),
+            (Dec19x19::MIN + step, neg_one),
+            (Dec19x19::MAX, step),
+            (Dec19x19::MIN, step),
+            (step, Dec19x19::MAX),
+            (step, Dec19x19::MIN),
+            (Dec19x19::MAX, Dec19x19::MAX),
+            (Dec19x19::MIN, Dec19x19::MIN),
+            (Dec19x19::MAX, Dec19x19::MIN),
+            (Dec19x19::MIN, Dec19x19::MAX),
+            // 1-limb vs 2-limb divisor boundaries around u64::MAX
+            (Dec19x19!(100), Dec19x19::from_repr(u64::MAX as i128)),
+            (Dec19x19!(100), Dec19x19::from_repr((u64::MAX as i128) + 1)),
+            (Dec19x19::MAX, Dec19x19::from_repr(u64::MAX as i128)),
+            (Dec19x19::MAX, Dec19x19::from_repr((u64::MAX as i128) + 1)),
+            (Dec19x19::from_repr(1i128 << 63), Dec19x19::from_repr(1i128 << 63)),
+            (Dec19x19::from_repr((1i128 << 64) - 1), Dec19x19::from_repr(1i128 << 64)),
+        ];
+
+        for &(a, b) in pairs {
+            let expected = ref_checked_div(a.repr, b.repr).map(Dec19x19::from_repr);
+            assert_eq!(a.checked_div(b), expected, "checked_div({:?}, {:?})", a.repr, b.repr);
+            if let Some(exp) = expected {
+                assert_eq!(a.unchecked_div(b), exp);
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xdead_beef_9876_5432);
+        for i in 0u64..10_000 {
+            let (a, b) = match i % 4 {
+                0 => (
+                    Dec19x19::rand(i, 0..=9, 0..=9),
+                    Dec19x19::rand(100_000 + i, 0..=9, 0..=9),
+                ),
+                1 => (
+                    Dec19x19::from_repr(rng.random::<i128>()),
+                    Dec19x19::from_repr(rng.random::<i128>()),
+                ),
+                // Small 1-limb divisor
+                2 => {
+                    let d = rng.random_range(1u64..=u64::MAX) as i128;
+                    let d = if rng.random_bool(0.5) { -d } else { d };
+                    (Dec19x19::from_repr(rng.random::<i128>()), Dec19x19::from_repr(d))
+                }
+                // Adversarial 2-limb divisor where top limb equals numerator top limb
+                _ => {
+                    let a_val = rng.random::<i128>();
+                    let (n2, n1, _) = mul_u128_by_u64(a_val.unsigned_abs(), FRAC_SCALE_U64);
+                    let d_mag = (((n2.max(1) as u128) << 64) | (n1 as u128).saturating_add(1))
+                        .min(i128::MAX as u128);
+                    let d_val = if rng.random_bool(0.5) { -(d_mag as i128) } else { d_mag as i128 };
+                    (Dec19x19::from_repr(a_val), Dec19x19::from_repr(d_val))
+                }
+            };
+            let expected = ref_checked_div(a.repr, b.repr).map(Dec19x19::from_repr);
+            assert_eq!(a.checked_div(b), expected, "div mismatch for {:?} / {:?}", a.repr, b.repr);
+            if let Some(exp) = expected {
+                assert_eq!(a.unchecked_div(b), exp);
+            }
+        }
+    }
+
+    #[test]
+    fn sqrt_exact_isqrt_invariant() {
+        assert_eq!(Dec19x19!(0).checked_sqrt(), Some(Dec19x19!(0)));
+        assert_eq!((-Dec19x19::SMALLEST_STEP).checked_sqrt(), None);
+        assert_eq!(Dec19x19::MIN.checked_sqrt(), None);
+
+        let mut cases = vec![
+            1i128,
+            2,
+            3,
+            4,
+            9,
+            10,
+            FRAC_SCALE_I128 - 1,
+            FRAC_SCALE_I128,
+            FRAC_SCALE_I128 + 1,
+            i128::MAX - 1,
+            i128::MAX,
+        ];
+        for b in 1..127 {
+            let p = 1i128 << b;
+            cases.push(p - 1);
+            cases.push(p);
+            if p < i128::MAX {
+                cases.push(p + 1);
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0x1111_2222_3333_4444);
+        for _ in 0..10_000 {
+            let bits = rng.random_range(1u32..=127);
+            let mask = if bits == 127 { i128::MAX as u128 } else { (1u128 << bits) - 1 };
+            let v = (rng.random::<u128>() & mask).max(1) as i128;
+            cases.push(v);
+        }
+
+        for r in cases {
+            let s = Dec19x19::from_repr(r).unchecked_sqrt().repr as u128;
+            let n = mul_u128_by_u64(r as u128, FRAC_SCALE_U64);
+            let sq = sq_u96(s);
+            let sq_next = sq_u96(s + 1);
+            assert!(sq <= n && n < sq_next, "isqrt invariant failed for repr={r}: s={s}");
+        }
+    }
+
+    #[test]
+    fn ln_bit_exact_parity() {
+        assert_eq!(Dec19x19!(0).checked_ln(), None);
+        assert_eq!((-Dec19x19::SMALLEST_STEP).checked_ln(), None);
+        assert_eq!(Dec19x19::MIN.checked_ln(), None);
+
+        let mut cases = vec![
+            1i128,
+            2,
+            3,
+            FRAC_SCALE_I128 - 1,
+            FRAC_SCALE_I128,
+            FRAC_SCALE_I128 + 1,
+            (SQRT2_DN_U128 - 1) as i128,
+            SQRT2_DN_U128 as i128,
+            (SQRT2_DN_U128 + 1) as i128,
+            (SQRT2_UP_U128 - 1) as i128,
+            SQRT2_UP_U128 as i128,
+            (SQRT2_UP_U128 + 1) as i128,
+            i128::MAX - 1,
+            i128::MAX,
+        ];
+        for b in 1..127 {
+            let p = 1i128 << b;
+            cases.push(p - 1);
+            cases.push(p);
+            if p < i128::MAX {
+                cases.push(p + 1);
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0xaaaa_bbbb_cccc_dddd);
+        for _ in 0..5_000 {
+            let bits = rng.random_range(1u32..=127);
+            let mask = if bits == 127 { i128::MAX as u128 } else { (1u128 << bits) - 1 };
+            let v = (rng.random::<u128>() & mask).max(1) as i128;
+            cases.push(v);
+        }
+
+        for r in cases {
+            let got = Dec19x19::from_repr(r).unchecked_ln().repr;
+            let expected = ref_ln(r);
+            assert_eq!(got, expected, "ln mismatch for repr={r}");
+        }
+    }
+
+    #[test]
+    fn rounding_and_truncation_differential_parity() {
+        let mut vals = vec![
+            0i128,
+            1,
+            -1,
+            FRAC_SCALE_I128,
+            -FRAC_SCALE_I128,
+            FRAC_SCALE_I128_HALF,
+            -FRAC_SCALE_I128_HALF,
+            FRAC_SCALE_I128_HALF - 1,
+            -(FRAC_SCALE_I128_HALF - 1),
+            i128::MAX,
+            i128::MIN,
+            Dec19x19::MAX_INT.repr,
+            Dec19x19::MAX_INT.repr - 1,
+            Dec19x19::MAX_INT.repr + 1,
+            Dec19x19::MIN_INT.repr,
+            Dec19x19::MIN_INT.repr - 1,
+            Dec19x19::MIN_INT.repr + 1,
+        ];
+        let mut rng = StdRng::seed_from_u64(0x9999_8888_7777_6666);
+        for i in 0..2_000 {
+            vals.push(Dec19x19::rand(i, 0..=19, 0..=19).repr);
+            vals.push(rng.random::<i128>());
+        }
+
+        for &r in &vals {
+            let d = Dec19x19::from_repr(r);
+
+            // Base scale = 10^19
+            assert_eq!(d.trunc().repr, (r / FRAC_SCALE_I128) * FRAC_SCALE_I128);
+            let exp_floor = {
+                let t = (r / FRAC_SCALE_I128) * FRAC_SCALE_I128;
+                if (r % FRAC_SCALE_I128 != 0) && r < 0 {
+                    t.checked_sub(FRAC_SCALE_I128).unwrap_or(r)
+                } else {
+                    t
+                }
+            };
+            assert_eq!(d.floor().repr, exp_floor, "floor({r})");
+            let exp_ceil = {
+                let t = (r / FRAC_SCALE_I128) * FRAC_SCALE_I128;
+                if (r % FRAC_SCALE_I128 != 0) && r > 0 {
+                    t.checked_add(FRAC_SCALE_I128).unwrap_or(r)
+                } else {
+                    t
+                }
+            };
+            assert_eq!(d.ceil().repr, exp_ceil, "ceil({r})");
+            let exp_round = {
+                let bias = if r < 0 { -FRAC_SCALE_I128_HALF } else { FRAC_SCALE_I128_HALF };
+                let q = r.checked_add(bias).map_or(r / FRAC_SCALE_I128, |t| t / FRAC_SCALE_I128);
+                q * FRAC_SCALE_I128
+            };
+            assert_eq!(d.round().repr, exp_round, "round({r})");
+
+            // Check conversions
+            assert_eq!(i128::from(d), r / FRAC_SCALE_I128);
+        }
+
+        // Check all digits -21..=21 across boundary values and a sample of random values
+        for &r in vals.iter().take(200) {
+            let d = Dec19x19::from_repr(r);
+            for digits in -21..=21 {
+                let scale = crate::i128_ops::POW10[crate::i128_ops::scale_index_for(digits)];
+                let exp_trunc = (r / scale) * scale;
+                assert_eq!(d.trunc_to(digits).repr, exp_trunc, "trunc_to({r}, {digits})");
+                let exp_floor = if (r % scale != 0) && r < 0 {
+                    exp_trunc.checked_sub(scale).unwrap_or(r)
+                } else {
+                    exp_trunc
+                };
+                assert_eq!(d.floor_to(digits).repr, exp_floor, "floor_to({r}, {digits})");
+                let exp_ceil = if (r % scale != 0) && r > 0 {
+                    exp_trunc.checked_add(scale).unwrap_or(r)
+                } else {
+                    exp_trunc
+                };
+                assert_eq!(d.ceil_to(digits).repr, exp_ceil, "ceil_to({r}, {digits})");
+                let half = scale / 2;
+                let bias = if r < 0 { -half } else { half };
+                let exp_round = r.checked_add(bias).map_or(r / scale, |t| t / scale) * scale;
+                assert_eq!(d.round_to(digits).repr, exp_round, "round_to({r}, {digits})");
+            }
+        }
     }
 }
